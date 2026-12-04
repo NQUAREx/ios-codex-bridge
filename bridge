@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+prefix=/data/data/com.termux/files/usr
+termux_home=/data/data/com.termux/files/home
+native="$termux_home/.local/share/ios-codex-bridge$prefix"
+run="$prefix/var/run/ios-bridge"
+export USBMUXD_SOCKET_ADDRESS="$run/mux"
+pmd="$PWD/.venv/bin/pymobiledevice3"
+wda_args=(developer dvt xcuitest --userspace --env USE_IP=127.0.0.1 --env USE_PORT=8100 --env MJPEG_SERVER_PORT=9100)
+
+termux() (
+    cd -- "$termux_home"
+    unset LD_PRELOAD
+    export PREFIX="$prefix" HOME="$termux_home" TMPDIR="$prefix/tmp"
+    export PATH="$native/bin:$prefix/bin:/system/bin"
+    export LD_LIBRARY_PATH="$native/lib:$prefix/lib"
+    timeout 90 "$@"
+)
+
+daemon_running() {
+    local pid
+    [[ -s "$run/pid" ]] || return 1
+    pid=$(<"$run/pid")
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    [[ -r "/proc/$pid/cmdline" ]] || return 1
+    grep -zFxq "$native/bin/usbmuxd" "/proc/$pid/cmdline" 2>/dev/null &&
+        grep -zFxq "$run/pid" "/proc/$pid/cmdline" 2>/dev/null
+}
+
+device_visible() {
+    local devices
+    [[ -S "$run/mux" ]] || return 1
+    devices=$(timeout 5 "$pmd" usbmux list --simple --usb 2>/dev/null) || return 1
+    [[ "$devices" != '[]' ]]
+}
+
+wda_running() {
+    local pid
+    [[ -s "$run/wda.pid" ]] || return 1
+    pid=$(<"$run/wda.pid")
+    [[ "$pid" =~ ^[0-9]+$ && -r "/proc/$pid/cmdline" ]] || return 1
+    grep -zFxq "$pmd" "/proc/$pid/cmdline" 2>/dev/null &&
+        grep -zFxq xcuitest "/proc/$pid/cmdline" 2>/dev/null
+}
+
+case "${1:-status}" in
+    usb-list)
+        termux termux-usb -l
+        ;;
+    start)
+        if device_visible; then
+            echo "usbmuxd отвечает"
+            exit
+        fi
+        install -d -m 700 "$run" "$prefix/var/lib/lockdown"
+        if daemon_running; then
+            "$PWD/bridge" stop
+        fi
+        device=${2:-}
+        if [[ -z "$device" ]]; then
+            devices=$(termux termux-usb -l)
+            device=$(python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit("Подключите один iPhone или укажите его USB-путь") if len(d)!=1 else print(d[0])' <<<"$devices")
+        fi
+        [[ "$device" =~ ^/dev/bus/usb/[0-9]+/[0-9]+$ ]] || { echo "Неверный USB-путь" >&2; exit 2; }
+        termux termux-usb -r "$device"
+        termux termux-usb -E -e "$native/bin/usbmuxd --socket $run/mux --pidfile $run/pid --logfile $run/mux.log" "$device"
+        for ((i=0; i<20; i++)); do
+            if device_visible; then
+                exit
+            fi
+            sleep 0.25
+        done
+        echo "usbmuxd не ответил. Журнал: $run/mux.log" >&2
+        exit 1
+        ;;
+    stop)
+        "$PWD/bridge" wda-stop
+        if daemon_running; then
+            termux "$native/bin/usbmuxd" --pidfile "$run/pid" --force-exit
+            for ((i=0; i<80; i++)); do
+                if ! daemon_running; then
+                    exit 0
+                fi
+                sleep 0.1
+            done
+            echo "usbmuxd не завершился" >&2
+            exit 1
+        fi
+        ;;
+    reconnect)
+        "$PWD/bridge" stop
+        "$PWD/bridge" start "${2:-}"
+        if [[ -s "$run/wda-bundle" ]]; then
+            "$PWD/bridge" wda-start
+        fi
+        ;;
+    status)
+        exec timeout 15 "$pmd" usbmux list --simple
+        ;;
+    pmd)
+        shift
+        exec "$pmd" "$@"
+        ;;
+    wda-start)
+        mkdir -p "$run"
+        bundle=${2:-}
+        if [[ -z "$bundle" && -s "$run/wda-bundle" ]]; then bundle=$(<"$run/wda-bundle"); fi
+        [[ "$bundle" =~ ^[A-Za-z0-9][A-Za-z0-9.-]+$ ]] || { echo "Укажите bundle ID XCTest runner" >&2; exit 2; }
+        if wda_running && [[ -s "$run/wda-bundle" && "$bundle" == "$(<"$run/wda-bundle")" ]] &&
+            timeout 7 "$pmd" developer wda status >/dev/null 2>&1; then
+            echo "WebDriverAgent отвечает"
+            exit 0
+        fi
+        if wda_running; then
+            "$PWD/bridge" wda-stop
+        fi
+        printf '%s\n' "$bundle" > "$run/wda-bundle"
+        nohup setsid bash -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' wda "$run/wda.pid" \
+            "$pmd" "${wda_args[@]}" "$bundle" </dev/null >"$run/wda.log" 2>&1 &
+        for ((i=0; i<90; i++)); do
+            if wda_running && grep -q 'testCaseDidStart' "$run/wda.log" &&
+                timeout 7 "$pmd" developer wda status >/dev/null 2>&1; then
+                echo "WebDriverAgent отвечает"
+                exit 0
+            fi
+            if ((i > 6)) && ! wda_running; then
+                break
+            fi
+            sleep 0.4
+        done
+        echo "WDA не вышел на порт 8100. Журнал: $run/wda.log" >&2
+        exit 1
+        ;;
+    wda-stop)
+        if wda_running; then
+            kill -TERM "$(<"$run/wda.pid")"
+            for ((i=0; i<80; i++)); do
+                wda_running || exit 0
+                sleep 0.1
+            done
+            echo "XCTest runner не завершился" >&2
+            exit 1
+        fi
+        ;;
+    wda-run)
+        bundle=${2:?Укажите точный bundle ID установленного XCTest runner}
+        exec "$pmd" "${wda_args[@]}" "$bundle"
+        ;;
+    signing-ui)
+        gui="$PWD/downloads/squashfs-root/AppRun"
+        [[ -x "$gui" ]] || { echo "Распакуйте официальный AppImage iLoader в downloads/" >&2; exit 1; }
+        if [[ ! -e /run/usbmuxd && ! -L /run/usbmuxd ]]; then
+            ln -s "$USBMUXD_SOCKET_ADDRESS" /run/usbmuxd
+        fi
+        export DISPLAY=${2:-:108}
+        if ! xdpyinfo >/dev/null 2>&1; then
+            [[ ! -e "/tmp/.X${DISPLAY#:}-lock" ]] || {
+                echo "Этот номер дисплея уже использован. Укажите свободный, например :109." >&2
+                exit 1
+            }
+            (
+                cd -- "$termux_home"
+                nohup setsid env -u LD_PRELOAD PATH="$prefix/bin:/system/bin" PREFIX="$prefix" \
+                    HOME="$termux_home" TMPDIR="$prefix/tmp" "$prefix/bin/termux-x11" "$DISPLAY" \
+                    -nolisten tcp -noreset </dev/null >"$run/x11.log" 2>&1 &
+            )
+            for ((i=0; i<20; i++)); do
+                xdpyinfo >/dev/null 2>&1 && break
+                sleep 0.3
+            done
+            xdpyinfo >/dev/null
+        fi
+        if ! xdotool search --onlyvisible --class '^Iloader$' >/dev/null 2>&1; then
+            export XDG_RUNTIME_DIR="$PWD/.gui-runtime"
+            install -d -m 700 "$XDG_RUNTIME_DIR"
+            export GDK_BACKEND=x11 WEBKIT_DISABLE_COMPOSITING_MODE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 LIBGL_ALWAYS_SOFTWARE=1
+            nohup setsid dbus-run-session -- "$gui" </dev/null >"$run/iloader.log" 2>&1 &
+            for ((i=0; i<20; i++)); do
+                xdotool search --onlyvisible --class '^Iloader$' >/dev/null 2>&1 && break
+                sleep 0.3
+            done
+            xdotool search --onlyvisible --class '^Iloader$' >/dev/null
+        fi
+        echo "iLoader открыт на дисплее $DISPLAY. Переключитесь в Termux:X11."
+        ;;
+    mcp)
+        exec "$PWD/.venv/bin/python" "$PWD/server.py"
+        ;;
+    *)
+        echo "Использование: bridge {usb-list|start [USB-путь]|stop|reconnect [USB-путь]|status|pmd …|wda-start [bundle-id]|wda-stop|wda-run bundle-id|signing-ui [:дисплей]|mcp}" >&2
+        exit 2
+        ;;
+esac
